@@ -45,6 +45,7 @@ async def handle_find_entities(**params: Any) -> dict[str, Any]:
         limit=params.get("limit", 25),
         last_synced=params.get("last_synced"),
         category_id=params.get("category_id"),
+        entry_filter=params.get("entry_filter", "all"),
     )
 
 
@@ -127,6 +128,20 @@ async def handle_manage_attributes(**params: Any) -> list[dict[str, Any]]:
     operations = get_operations()
     return await operations.manage_attributes(
         int(params["entity_id"]), params.get("attributes", [])
+    )
+
+
+async def handle_get_relations(**params: Any) -> list[dict[str, Any]]:
+    """List the relations (Connections) that start at one or more entities."""
+    operations = get_operations()
+    return await operations.get_relations(params.get("entity_ids", []))
+
+
+async def handle_manage_relations(**params: Any) -> list[dict[str, Any]]:
+    """Create, update or delete relations that start at one entity."""
+    operations = get_operations()
+    return await operations.manage_relations(
+        int(params["entity_id"]), params.get("relations", [])
     )
 
 
