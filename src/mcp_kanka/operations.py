@@ -23,10 +23,13 @@ from .types import (
     UpdatePostResult,
 )
 from .utils import (
+    entity_has_entry,
+    filter_entities_by_entry,
     filter_entities_by_name,
     filter_entities_by_tags,
     filter_entities_by_type,
     filter_journals_by_date_range,
+    is_newer_timestamp,
     paginate_results,
     search_in_content,
 )
@@ -78,6 +81,9 @@ class PartialSuccessError(KankaOperationsError):
 class KankaOperations:
     """High-level operations for Kanka, used by both MCP tools and external scripts."""
 
+    # check_entity_updates reads at most this many pages of 100 entities.
+    CHECK_UPDATES_MAX_PAGES = 20
+
     def __init__(self, service: KankaService | None = None):
         """Initialize operations with optional service instance.
 
@@ -101,6 +107,7 @@ class KankaOperations:
         limit: int = 25,
         last_synced: str | None = None,
         category_id: int | None = None,
+        entry_filter: str = "all",
     ) -> dict[str, Any]:
         """Find entities with search and filtering capabilities.
 
@@ -118,10 +125,18 @@ class KankaOperations:
             limit: Number of results per page (0 for all)
             last_synced: ISO timestamp to get only entities modified after this time
             category_id: Category id, required for entity_type "custom"
+            entry_filter: "all" (default), "empty" (no entry text yet) or
+                "filled" (has entry text)
 
         Returns:
-            Dictionary with entities and sync_info
+            Dictionary with entities and sync_info. Entities returned with
+            include_full=False carry entity_id, name, entity_type and has_entry.
         """
+        if entry_filter not in ("all", "empty", "filled"):
+            raise ValueError(
+                f"Invalid entry_filter '{entry_filter}'. Use all, empty or filled."
+            )
+
         # Validate entity type if provided
         valid_types = list(ALL_ENTITY_TYPES)
         if entity_type and entity_type not in valid_types:
@@ -180,21 +195,9 @@ class KankaOperations:
                             logger.debug(f"Could not search {et}: {e}")
                             continue
 
-                # Apply content search
+                # Apply content search. Stripping to minimal data happens at the
+                # end, so the filters below still see type, tags and entry.
                 entities = search_in_content(entities, query)
-
-                # If not including full details, strip to minimal data
-                if not include_full:
-                    minimal_entities = []
-                    for entity in entities:
-                        minimal_entities.append(
-                            {
-                                "entity_id": entity["entity_id"],
-                                "name": entity["name"],
-                                "entity_type": entity["entity_type"],
-                            }
-                        )
-                    entities = minimal_entities
             else:
                 # List entities of specific type (no search)
                 if not entity_type:
@@ -227,6 +230,9 @@ class KankaOperations:
 
             if tags:
                 entities = filter_entities_by_tags(entities, tags)
+
+            if entry_filter != "all":
+                entities = filter_entities_by_entry(entities, entry_filter)
 
             if date_range and entity_type == "journal":
                 start = date_range.get("start")
@@ -268,6 +274,7 @@ class KankaOperations:
                         "entity_id": e["entity_id"],
                         "name": e["name"],
                         "entity_type": e["entity_type"],
+                        "has_entry": entity_has_entry(e),
                     }
                     for e in paginated
                 ]
@@ -627,6 +634,81 @@ class KankaOperations:
                 )
         return results
 
+    async def get_relations(self, entity_ids: list[int]) -> list[dict[str, Any]]:
+        """Return the relations that start at each entity (it is the owner)."""
+        results: list[dict[str, Any]] = []
+        for entity_id in entity_ids:
+            try:
+                results.append(
+                    {
+                        "entity_id": entity_id,
+                        "relations": self.service.list_relations(entity_id),
+                        "success": True,
+                        "error": None,
+                    }
+                )
+            except Exception as e:
+                logger.error(f"Failed to list relations for {entity_id}: {e}")
+                results.append(
+                    {
+                        "entity_id": entity_id,
+                        "relations": [],
+                        "success": False,
+                        "error": str(e),
+                    }
+                )
+        return results
+
+    async def manage_relations(
+        self, entity_id: int, relations: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Create, update or delete relations that start at one entity.
+
+        Items without "id" are created (target_id and relation required).
+        Items with "id" are updated, or deleted when "delete" is true.
+        All ids are entity ids.
+        """
+        results: list[dict[str, Any]] = []
+        for item in relations:
+            relation_id = item.get("id")
+            try:
+                if relation_id and item.get("delete"):
+                    self.service.delete_relation(entity_id, int(relation_id))
+                    results.append(
+                        {
+                            "id": relation_id,
+                            "action": "deleted",
+                            "success": True,
+                            "error": None,
+                        }
+                    )
+                elif relation_id:
+                    row = self.service.update_relation(
+                        entity_id, int(relation_id), item
+                    )
+                    results.append(
+                        {**row, "action": "updated", "success": True, "error": None}
+                    )
+                else:
+                    rows = self.service.create_relation(entity_id, item)
+                    entry = {**rows[0], "action": "created", "success": True}
+                    if len(rows) > 1:
+                        entry["mirror_ids"] = [r["id"] for r in rows[1:]]
+                    entry["error"] = None
+                    results.append(entry)
+            except Exception as e:
+                logger.error(f"Relation change failed on {entity_id}: {e}")
+                results.append(
+                    {
+                        "id": relation_id,
+                        "relation": item.get("relation"),
+                        "action": "failed",
+                        "success": False,
+                        "error": str(e),
+                    }
+                )
+        return results
+
     async def delete_entities(self, entity_ids: list[int]) -> list[DeleteEntityResult]:
         """Delete one or more entities.
 
@@ -678,6 +760,7 @@ class KankaOperations:
                     name=post_input["name"],
                     entry=post_input.get("entry"),
                     is_hidden=post_input.get("is_hidden", False),
+                    position=post_input.get("position"),
                 )
 
                 result: CreatePostResult = {
@@ -723,6 +806,7 @@ class KankaOperations:
                     name=update["name"],
                     entry=update.get("entry"),
                     is_hidden=update.get("is_hidden"),
+                    position=update.get("position"),
                 )
 
                 result: UpdatePostResult = {
@@ -814,16 +898,20 @@ class KankaOperations:
 
         modified_entity_ids = []
         deleted_entity_ids = []
+        unverified_entity_ids = []
 
         try:
             # Get all entities using the entities endpoint
             # This is more efficient than checking each entity individually
-            page = 1
             all_entities = {}
+            # False when the page limit stopped the scan before the end of the
+            # list; ids that were not seen can then not be called deleted.
+            scan_complete = False
 
-            while page <= 20:  # Reasonable limit to avoid infinite loops
+            for page in range(1, self.CHECK_UPDATES_MAX_PAGES + 1):
                 batch = self.service.client.entities(page=page, limit=100)
                 if not batch:
+                    scan_complete = True
                     break
 
                 for entity_data in batch:
@@ -832,8 +920,8 @@ class KankaOperations:
                         all_entities[entity_id] = entity_data
 
                 if len(batch) < 100:
+                    scan_complete = True
                     break
-                page += 1
 
             # Check each requested entity
             for entity_id in entity_ids:
@@ -841,20 +929,25 @@ class KankaOperations:
                     entity_data = all_entities[entity_id]
                     updated_at = entity_data.get("updated_at")
 
-                    if updated_at and updated_at > last_synced:
+                    if updated_at and is_newer_timestamp(updated_at, last_synced):
                         modified_entity_ids.append(entity_id)
-                else:
+                elif scan_complete:
                     # Entity not found - might be deleted
                     deleted_entity_ids.append(entity_id)
+                else:
+                    unverified_entity_ids.append(entity_id)
 
             # Get current timestamp
             check_timestamp = datetime.now(timezone.utc).isoformat()
 
-            return {
+            check_result: CheckEntityUpdatesResult = {
                 "modified_entity_ids": modified_entity_ids,
                 "deleted_entity_ids": deleted_entity_ids,
                 "check_timestamp": check_timestamp,
             }
+            if unverified_entity_ids:
+                check_result["unverified_entity_ids"] = unverified_entity_ids
+            return check_result
 
         except Exception as e:
             logger.error(f"Check entity updates failed: {e}")
