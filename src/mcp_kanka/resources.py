@@ -50,7 +50,7 @@ def get_kanka_context() -> str:
             "examples": ["[entity:1234]", "[entity:1234|the ancient dragon]"],
             "note": "The MCP server preserves these during Markdown/HTML conversion",
         },
-        "limitations": "Attributes and relations are not available. Type-specific fields are passed through 'fields' without validation. Deleting is only possible for character, creature, location, organization, race, note, journal and quest.",
+        "limitations": "Relations (Connections) are listed per owner entity with get_relations and changed with manage_relations; they use entity ids. Type-specific fields are passed through 'fields' without validation. Deleting (entities, posts, attributes, relations) is off unless the server runs with KANKA_ALLOW_DELETE=1; entities can only be deleted for character, creature, location, organization, race, note, journal and quest. The server may be limited to read-only (KANKA_CAMPAIGN_ALLOWLIST) or ask for confirmation before writing (KANKA_CONFIRM_WRITES): then a write first returns a preview with a confirm_token, which must be repeated with the same arguments.",
     }
 
     return json.dumps(context, indent=2)
