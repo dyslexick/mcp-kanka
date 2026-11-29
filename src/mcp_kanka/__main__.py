@@ -6,6 +6,7 @@ An MCP server that provides tools for interacting with Kanka campaigns.
 """
 
 import asyncio
+import json
 import logging
 import os
 from typing import Any
@@ -16,19 +17,22 @@ from dotenv import load_dotenv
 from mcp.server import Server
 from pydantic import AnyUrl
 
+from . import safety
 from .resources import get_kanka_context
 from .tools import (
     handle_archive_entities,
-    handle_get_attributes,
-    handle_manage_attributes,
     handle_check_entity_updates,
     handle_create_entities,
     handle_create_posts,
     handle_delete_entities,
     handle_delete_posts,
     handle_find_entities,
+    handle_get_attributes,
     handle_get_entities,
+    handle_get_relations,
     handle_list_categories,
+    handle_manage_attributes,
+    handle_manage_relations,
     handle_update_entities,
     handle_update_posts,
 )
@@ -72,6 +76,11 @@ async def read_resource(uri: str) -> str:
 @app.list_tools()  # type: ignore[no-untyped-call, untyped-decorator]
 async def list_tools() -> list[types.Tool]:
     """List available tools."""
+    return _with_confirm_token(_tool_definitions())
+
+
+def _tool_definitions() -> list[types.Tool]:
+    """All tool definitions."""
     return [
         types.Tool(
             name="find_entities",
@@ -141,6 +150,12 @@ async def list_tools() -> list[types.Tool]:
                     "category_id": {
                         "type": "integer",
                         "description": "Category id from list_categories; required with entity_type 'custom'",
+                    },
+                    "entry_filter": {
+                        "type": "string",
+                        "enum": ["all", "empty", "filled"],
+                        "default": "all",
+                        "description": "Only entities without entry text ('empty') or with entry text ('filled'). With include_full=false every result carries has_entry.",
                     },
                 },
             },
@@ -315,6 +330,81 @@ async def list_tools() -> list[types.Tool]:
             },
         ),
         types.Tool(
+            name="get_relations",
+            description="List the relations (called Connections in the Kanka interface) that start at one or more entities. Only relations where the entity is the owner are returned. All ids are entity ids, not the type-specific ids.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "entity_ids": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "Array of entity IDs",
+                    },
+                },
+                "required": ["entity_ids"],
+            },
+        ),
+        types.Tool(
+            name="manage_relations",
+            description="Create, update or delete relations (Connections) that start at one entity. Items without id are created (target_id and relation required); items with id are updated, or deleted with delete=true (needs KANKA_ALLOW_DELETE=1). All ids are entity ids, not the type-specific ids. two_way=true also creates the reverse relation.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "entity_id": {
+                        "type": "integer",
+                        "description": "Entity ID of the owner of the relations",
+                    },
+                    "relations": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {
+                                    "type": "integer",
+                                    "description": "Relation ID (omit to create)",
+                                },
+                                "target_id": {
+                                    "type": "integer",
+                                    "description": "Entity ID of the target",
+                                },
+                                "relation": {
+                                    "type": "string",
+                                    "description": "Text of the relation, e.g. 'Ally of', 'Lives in'",
+                                },
+                                "attitude": {
+                                    "type": "integer",
+                                    "minimum": -100,
+                                    "maximum": 100,
+                                    "description": "-100 (hostile) to 100 (friendly)",
+                                },
+                                "colour": {
+                                    "type": "string",
+                                    "description": "Hex colour, e.g. '#c0392b'",
+                                },
+                                "is_pinned": {
+                                    "type": "boolean",
+                                    "description": "Show in the entity sidebar",
+                                },
+                                "two_way": {
+                                    "type": "boolean",
+                                    "description": "Also create the reverse relation",
+                                },
+                                "is_hidden": {
+                                    "type": "boolean",
+                                    "description": "If true, hidden from players (admin-only). Omit for the campaign default.",
+                                },
+                                "delete": {
+                                    "type": "boolean",
+                                    "description": "Delete this relation (needs id and KANKA_ALLOW_DELETE=1)",
+                                },
+                            },
+                        },
+                    },
+                },
+                "required": ["entity_id", "relations"],
+            },
+        ),
+        types.Tool(
             name="archive_entities",
             description="Archive or unarchive entities (reversible; archived entities stay in Kanka). Works for all entity types.",
             inputSchema={
@@ -373,6 +463,10 @@ async def list_tools() -> list[types.Tool]:
                                     "type": "boolean",
                                     "description": "If true, hidden from players (admin-only)",
                                 },
+                                "position": {
+                                    "type": "integer",
+                                    "description": "Order of the post on the entity, lower is further up (1 = top). Omit for Kanka's default. Existing posts are not renumbered.",
+                                },
                             },
                             "required": ["entity_id", "name"],
                         },
@@ -411,6 +505,10 @@ async def list_tools() -> list[types.Tool]:
                                 "is_hidden": {
                                     "type": "boolean",
                                     "description": "If true, hidden from players (admin-only)",
+                                },
+                                "position": {
+                                    "type": "integer",
+                                    "description": "New order of the post, lower is further up (1 = top)",
                                 },
                             },
                             "required": ["entity_id", "post_id", "name"],
@@ -474,12 +572,48 @@ async def list_tools() -> list[types.Tool]:
     ]
 
 
+def _with_confirm_token(tools: list[types.Tool]) -> list[types.Tool]:
+    """Declare the optional confirm_token on the tools that write."""
+    for tool in tools:
+        if tool.name in safety.WRITE_TOOLS:
+            tool.inputSchema.setdefault("properties", {})["confirm_token"] = {
+                "type": "string",
+                "description": "Only when the server asks for confirmation (KANKA_CONFIRM_WRITES): the token from the preview, with otherwise identical arguments.",
+            }
+    return tools
+
+
+def _confirmation_preview(name: str, arguments: dict[str, Any]) -> str:
+    """Preview returned instead of running a write that needs confirmation."""
+    token = safety.make_confirm_token(name, arguments)
+    destructive = safety.is_destructive(name, arguments)
+    shown = {k: v for k, v in arguments.items() if k != "confirm_token"}
+    return (
+        "PREVIEW ONLY, nothing was changed. "
+        + ("This call DELETES data. " if destructive else "")
+        + "Show the user what will happen and, once they agree, repeat the "
+        f"call with exactly the same arguments plus confirm_token={token!r}.\n"
+        f"Tool: {name}\nArguments: {json.dumps(shown, ensure_ascii=False, default=str)}"
+    )
+
+
 @app.call_tool()  # type: ignore[untyped-decorator]
 async def call_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]:
     """Handle tool calls."""
     logger.info(f"Tool called: {name} with arguments: {arguments}")
 
     try:
+        if safety.needs_confirmation(name, arguments) and not safety.token_valid(
+            name, arguments, arguments.get("confirm_token")
+        ):
+            return [
+                types.TextContent(
+                    type="text", text=_confirmation_preview(name, arguments)
+                )
+            ]
+        # The token only belongs to the confirmation step, not to the tools.
+        arguments = {k: v for k, v in arguments.items() if k != "confirm_token"}
+
         result: Any
         if name == "find_entities":
             result = await handle_find_entities(**arguments)
@@ -493,6 +627,10 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[types.TextCont
             result = await handle_get_attributes(**arguments)
         elif name == "manage_attributes":
             result = await handle_manage_attributes(**arguments)
+        elif name == "get_relations":
+            result = await handle_get_relations(**arguments)
+        elif name == "manage_relations":
+            result = await handle_manage_relations(**arguments)
         elif name == "archive_entities":
             result = await handle_archive_entities(**arguments)
         elif name == "delete_entities":
@@ -528,6 +666,7 @@ async def main() -> None:
         raise ValueError("KANKA_CAMPAIGN_ID environment variable is required")
 
     logger.info("Starting Kanka MCP server...")
+    logger.info(f"Safety settings: {safety.describe()}")
 
     # Run the server
     async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
