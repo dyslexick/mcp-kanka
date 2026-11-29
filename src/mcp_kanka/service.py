@@ -25,6 +25,7 @@ from kanka.models import (
     Tag,
 )
 
+from . import safety
 from .converter import ContentConverter
 from .types import (
     ATTRIBUTE_TYPE_IDS,
@@ -174,7 +175,9 @@ class KankaService:
                 "KANKA_TOKEN and KANKA_CAMPAIGN_ID environment variables are required"
             )
 
-        self.client = KankaClient(token=token, campaign_id=int(campaign_id))
+        self.campaign_id = int(campaign_id)
+        self.client = KankaClient(token=token, campaign_id=self.campaign_id)
+        self._install_request_guard()
         self.converter = ContentConverter()
         self._tag_cache: dict[str, Tag] = {}
         self._managers: dict[str, Any] = {}
@@ -182,6 +185,26 @@ class KankaService:
         # so one generic manager serves entities without a type manager
         # (e.g. entries of custom categories).
         self._post_manager: Any = EntityManager(self.client, "entities", Entity)
+
+    def _install_request_guard(self) -> None:
+        """Route every request of the client through the safety checks.
+
+        All writes, whether made by a python-kanka manager or directly, end up
+        in ``client._request``, so this is the one place where the campaign
+        allowlist and the delete switch cannot be bypassed by a code path that
+        forgot to check.
+        """
+        original = self.client._request
+
+        def guarded(method: str, endpoint: str, **kwargs: Any) -> Any:
+            verb = str(method).upper()
+            if verb in ("POST", "PUT", "PATCH", "DELETE"):
+                safety.require_write_allowed(self.campaign_id)
+                if verb == "DELETE":
+                    safety.require_delete_allowed()
+            return original(method, endpoint, **kwargs)
+
+        self.client._request = guarded  # type: ignore[method-assign]
 
     def _manager(self, entity_type: str) -> Any:
         """
@@ -1002,8 +1025,106 @@ class KankaService:
         return self._attribute_to_dict(row or {"id": attribute_id, **payload})
 
     def delete_attribute(self, entity_id: int, attribute_id: int) -> bool:
+        safety.require_delete_allowed()
         self.client._request(
             "DELETE", f"entities/{entity_id}/attributes/{attribute_id}"
+        )
+        return True
+
+    # ------------------------------------------------------------------
+    # Relations (called "Connections" in the Kanka interface)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _relation_to_dict(data: dict[str, Any]) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "id": data.get("id"),
+            "owner_id": data.get("owner_id"),
+            "target_id": data.get("target_id"),
+            "relation": data.get("relation"),
+            "attitude": data.get("attitude"),
+            "colour": data.get("colour"),
+            "is_pinned": bool(data.get("is_pinned", False)),
+            # visibility_id 2 = admin only, like for posts
+            "is_hidden": data.get("visibility_id") == 2,
+        }
+        if data.get("mirror_id") is not None:
+            result["mirror_id"] = data["mirror_id"]
+        return result
+
+    @staticmethod
+    def _relation_payload(data: dict[str, Any]) -> dict[str, Any]:
+        """Translate tool input into the Kanka relation payload."""
+        payload: dict[str, Any] = {}
+        if data.get("target_id") is not None:
+            payload["target_id"] = int(data["target_id"])
+        if data.get("relation") is not None:
+            payload["relation"] = str(data["relation"])
+        if data.get("attitude") is not None:
+            attitude = int(data["attitude"])
+            if not -100 <= attitude <= 100:
+                raise ValueError("attitude must be between -100 and 100")
+            payload["attitude"] = attitude
+        if data.get("colour") is not None:
+            payload["colour"] = str(data["colour"])
+        if data.get("is_pinned") is not None:
+            payload["is_pinned"] = bool(data["is_pinned"])
+        if data.get("two_way") is not None:
+            payload["two_way"] = bool(data["two_way"])
+        if data.get("is_hidden") is not None:
+            payload["visibility_id"] = 2 if data["is_hidden"] else 1
+        return payload
+
+    def list_relations(self, entity_id: int) -> list[dict[str, Any]]:
+        """List the relations that start at an entity (it is the owner).
+
+        Relations use entity ids, not the type-specific ids.
+        """
+        response = self.client._request("GET", f"entities/{entity_id}/relations")
+        rows = response.get("data", []) if isinstance(response, dict) else []
+        return [self._relation_to_dict(row) for row in rows]
+
+    def create_relation(
+        self, owner_entity_id: int, data: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Create a relation from an entity to another one.
+
+        Returns one row, or two when ``two_way`` creates the mirror relation.
+        """
+        payload = self._relation_payload(data)
+        if "target_id" not in payload:
+            raise ValueError("A relation needs a target_id (an entity id)")
+        if not payload.get("relation"):
+            raise ValueError("A relation needs a relation text, e.g. 'Ally of'")
+        payload["owner_id"] = int(owner_entity_id)
+        response = self.client._request(
+            "POST", f"entities/{owner_entity_id}/relations", json=payload
+        )
+        raw = response.get("data", {}) if isinstance(response, dict) else {}
+        rows = raw if isinstance(raw, list) else [raw]
+        return [self._relation_to_dict(row) for row in rows if row] or [
+            self._relation_to_dict(payload)
+        ]
+
+    def update_relation(
+        self, owner_entity_id: int, relation_id: int, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Update a relation. Only the given fields change."""
+        payload = self._relation_payload(data)
+        if not payload:
+            raise ValueError("Nothing to update: give at least one field")
+        response = self.client._request(
+            "PATCH",
+            f"entities/{owner_entity_id}/relations/{relation_id}",
+            json=payload,
+        )
+        raw = response.get("data", {}) if isinstance(response, dict) else {}
+        return self._relation_to_dict(raw or {"id": relation_id, **payload})
+
+    def delete_relation(self, owner_entity_id: int, relation_id: int) -> bool:
+        safety.require_delete_allowed()
+        self.client._request(
+            "DELETE", f"entities/{owner_entity_id}/relations/{relation_id}"
         )
         return True
 
@@ -1017,6 +1138,7 @@ class KankaService:
         Returns:
             True if successful
         """
+        safety.require_delete_allowed()
         try:
             # First get the entity to find its type
             entity_data = self.get_entity_by_id(entity_id)
@@ -1045,6 +1167,7 @@ class KankaService:
         name: str,
         entry: str | None = None,
         is_hidden: bool = False,
+        position: int | None = None,
     ) -> dict[str, Any]:
         """
         Create a post on an entity.
@@ -1054,6 +1177,8 @@ class KankaService:
             name: Post title
             entry: Post content in Markdown
             is_hidden: Whether post should be hidden from players (admin-only)
+            position: Order of the post on the entity (lower is further up);
+                None leaves Kanka's default
 
         Returns:
             Created post data
@@ -1073,12 +1198,17 @@ class KankaService:
             # Set visibility based on is_hidden
             visibility_id = 2 if is_hidden else 1
 
+            extra: dict[str, Any] = {}
+            if position is not None:
+                extra["position"] = int(position)
+
             # Create post - use entity_id, not the type-specific id
             post = manager.create_post(
                 entity_id,
                 name=name,
                 entry=html_entry or "",
                 visibility_id=visibility_id,
+                **extra,
             )
 
             return {
@@ -1097,6 +1227,7 @@ class KankaService:
         name: str,
         entry: str | None = None,
         is_hidden: bool | None = None,
+        position: int | None = None,
     ) -> bool:
         """
         Update a post.
@@ -1107,6 +1238,7 @@ class KankaService:
             name: Post title (required by API)
             entry: Post content in Markdown
             is_hidden: Whether post should be hidden from players (admin-only)
+            position: New order of the post (lower is further up); None keeps it
 
         Returns:
             True if successful
@@ -1125,6 +1257,9 @@ class KankaService:
 
             if entry is not None:
                 kwargs["entry"] = self.converter.markdown_to_html(entry)
+
+            if position is not None:
+                kwargs["position"] = int(position)
 
             # Handle visibility
             # For posts, use visibility_id
@@ -1153,6 +1288,7 @@ class KankaService:
         Returns:
             True if successful
         """
+        safety.require_delete_allowed()
         try:
             # Get entity to find its type
             entity_data = self.get_entity_by_id(entity_id)
@@ -1394,6 +1530,11 @@ class KankaService:
             result["entry"] = self.converter.html_to_markdown(post.entry)
         else:
             result["entry"] = None
+
+        # Order of the post on its entity, when Kanka reports one
+        position = getattr(post, "position", None)
+        if isinstance(position, int) and not isinstance(position, bool):
+            result["position"] = position
 
         return result
 
