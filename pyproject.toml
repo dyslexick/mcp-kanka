@@ -131,6 +131,7 @@ exclude = [
     "__pypackages__",
     "_build",
     "buck-out",
+    "build",
     "dist",
     "node_modules",
     "venv",
