@@ -422,7 +422,12 @@ class TestOperationsAndTools:
         )
 
         assert result["entities"] == [
-            {"entity_id": 901, "name": "Sessionplanung 3.05", "entity_type": "custom"}
+            {
+                "entity_id": 901,
+                "name": "Sessionplanung 3.05",
+                "entity_type": "custom",
+                "has_entry": False,
+            }
         ]
 
     @pytest.mark.asyncio
