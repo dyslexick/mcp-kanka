@@ -1,7 +1,7 @@
 """Utility functions for the Kanka MCP server."""
 
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from typing import Any
 
@@ -267,3 +267,51 @@ def search_in_content(
             results.append(entity)
 
     return results
+
+
+def entity_has_entry(entity: dict[str, Any]) -> bool:
+    """Whether an entity has entry text (whitespace only counts as empty)."""
+    return bool((entity.get("entry") or "").strip())
+
+
+def filter_entities_by_entry(
+    entities: list[dict[str, Any]], mode: str
+) -> list[dict[str, Any]]:
+    """
+    Filter entities by whether they have entry text.
+
+    Args:
+        entities: List of entities
+        mode: "empty" keeps entities without entry text, "filled" keeps those
+            with entry text, "all" keeps everything
+
+    Returns:
+        Filtered entities
+    """
+    if mode == "empty":
+        return [e for e in entities if not entity_has_entry(e)]
+    if mode == "filled":
+        return [e for e in entities if entity_has_entry(e)]
+    return entities
+
+
+def _parse_timestamp(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def is_newer_timestamp(updated_at: str, last_synced: str) -> bool:
+    """
+    Whether updated_at is later than last_synced.
+
+    Both are ISO 8601 timestamps; they are compared as moments in time, so
+    "Z", "+00:00", fractional seconds and other UTC offsets all work. Values
+    without a timezone count as UTC. If either cannot be parsed, the plain
+    string comparison is used as a fallback.
+    """
+    try:
+        return _parse_timestamp(updated_at) > _parse_timestamp(last_synced)
+    except (ValueError, TypeError, AttributeError):
+        return str(updated_at) > str(last_synced)

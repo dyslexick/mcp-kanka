@@ -1,6 +1,6 @@
 """Type definitions for the Kanka MCP server."""
 
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 # Supported entity types
 EntityType = Literal[
@@ -218,13 +218,14 @@ class EntityFull(TypedDict, total=False):
     header_uuid: str | None  # Header image gallery UUID
 
 
-class PostData(TypedDict):
+class PostData(TypedDict, total=False):
     """Post data structure."""
 
     id: int
     name: str
     entry: str | None
     is_hidden: bool
+    position: int  # Only when Kanka reports it
 
 
 class EntityWithPosts(EntityFull):
@@ -383,3 +384,6 @@ class CheckEntityUpdatesResult(TypedDict):
     modified_entity_ids: list[int]
     deleted_entity_ids: list[int]  # If API provides this
     check_timestamp: str  # ISO 8601 timestamp
+    # Only present when the scan hit its page limit: ids that were not seen
+    # and therefore could not be classified as deleted.
+    unverified_entity_ids: NotRequired[list[int]]
