@@ -129,6 +129,7 @@ Search and filter entities with comprehensive options and sync metadata.
 - `page` (optional): Page number for pagination (default: 1)
 - `include_full` (optional): Include full entity details (default: true)
 - `last_synced` (optional): ISO 8601 timestamp to get only entities modified after this time
+- `entry_filter` (optional): `all` (default), `empty` (only entities without entry text) or `filled`. With `include_full=false` every result carries `has_entry`, so "which NPCs have no text yet?" is one call: `entity_type: "character", entry_filter: "empty", include_full: false`
 
 **Returns:**
 ```json
@@ -215,6 +216,7 @@ Add posts (notes) to entities.
   - `name` (required): Post title
   - `entry` (optional): Post content in Markdown format
   - `is_hidden` (optional): If true, hidden from players (admin-only)
+  - `position` (optional): Order of the post on the entity, lower is further up (1 = top). Existing posts are not renumbered.
 
 **Returns:** Array of created posts with their IDs
 
@@ -228,6 +230,7 @@ Modify existing posts.
   - `name` (required): Post title (required by API even if unchanged)
   - `entry` (optional): Updated content in Markdown format
   - `is_hidden` (optional): If true, hidden from players (admin-only)
+  - `position` (optional): New order of the post, lower is further up
 
 **Returns:** Array of results with success/error status for each update
 
@@ -240,6 +243,31 @@ Remove posts from entities.
   - `post_id` (required): The post ID to delete
 
 **Returns:** Array of results with success/error status for each deletion
+
+### Relation Operations
+
+Relations are called "Connections" in the Kanka interface. They always use **entity ids**, never the type-specific ids. A relation belongs to its owner: `get_relations` lists the relations that start at an entity.
+
+#### `get_relations`
+**Parameters:** `entity_ids` (required): Array of entity IDs
+
+**Returns:** Per entity a list of relations with `id`, `owner_id`, `target_id`, `relation`, `attitude`, `colour`, `is_pinned`, `is_hidden`
+
+#### `manage_relations`
+Create, update or delete relations that start at one entity, in one call.
+
+**Parameters:**
+- `entity_id` (required): Entity ID of the owner
+- `relations`: Array of items. Without `id` a relation is created (`target_id` and `relation` required), with `id` it is updated, or deleted with `delete: true` (needs `KANKA_ALLOW_DELETE=1`):
+  - `target_id`: Entity ID of the target
+  - `relation`: Text, e.g. "Ally of"
+  - `attitude`: -100 (hostile) to 100 (friendly)
+  - `colour`: Hex colour, e.g. "#c0392b"
+  - `is_pinned`: Show in the entity sidebar
+  - `two_way`: Also create the reverse relation (the result lists its id under `mirror_ids`)
+  - `is_hidden`: Hidden from players (admin-only). Omit for the campaign default.
+
+**Returns:** One result per item with `action` (created, updated, deleted or failed), `success` and `error`
 
 ## Search & Filtering
 
@@ -361,6 +389,18 @@ This makes it easy to build sync scripts, bulk operations, or other tools that i
 The MCP server requires:
 - `KANKA_TOKEN`: Your Kanka API token
 - `KANKA_CAMPAIGN_ID`: The ID of your Kanka campaign
+
+### Safety switches (optional)
+
+| Variable | Default | Effect |
+|---|---|---|
+| `KANKA_ALLOW_DELETE` | off | Deleting (entities, posts, attributes, relations) only works with `1`. Archiving is not affected. |
+| `KANKA_CAMPAIGN_ALLOWLIST` | unset | Comma or space separated campaign ids. If set, the server can only write to campaigns on the list and is read-only for others. |
+| `KANKA_CONFIRM_WRITES` | off | `all` or `deletes`: a write first returns a preview and a `confirm_token` bound to the exact arguments; it only runs when repeated with the same arguments and that token. Any other non-off value counts as `all`. |
+
+The checks sit in front of every request to Kanka, so they hold for every tool. They are read when a request is made, and the server logs the active settings at startup.
+
+**Upgrading from an earlier version:** deleting used to work without a switch. Add `KANKA_ALLOW_DELETE=1` to the `env` of the server entry if you rely on it.
 
 ## Resources
 
