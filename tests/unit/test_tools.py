@@ -283,11 +283,13 @@ class TestFindEntities:
             "entity_id": 1,
             "name": "Alice Test",
             "entity_type": "character",
+            "has_entry": True,
         }
         assert entities[1] == {
             "entity_id": 2,
             "name": "Test Location",
             "entity_type": "location",
+            "has_entry": True,
         }
 
 
